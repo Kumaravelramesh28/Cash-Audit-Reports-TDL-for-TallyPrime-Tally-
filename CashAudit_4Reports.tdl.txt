@@ -1,0 +1,418 @@
+;; CashAudit_4Reports.tdl
+;; Cash audit exception reports for section 40A(3), 269ST, 269SS and 269T.
+;; Reports use the active Tally period; press F2 inside a report to change it.
+;; Review each exception, applicable exceptions and payment mode before tax use.
+;;
+;; Design notes
+;;  - Only Payment / Receipt vouchers that contain a cash ledger entry are read.
+;;  - The "counterparty" is every non-cash ledger on the opposite side of cash:
+;;      Payment voucher -> non-cash DEBIT entries  ($IsDeemedPositive = Yes)
+;;      Receipt voucher -> non-cash CREDIT entries ($IsDeemedPositive = No)
+;;  - Counterparty selection is done inside Aggr Compute (amount 0 when the entry
+;;    does not qualify), so the collection Filter only has to test the final
+;;    aggregated amount.  Rows that never qualify (e.g. the Cash ledger itself)
+;;    aggregate to 0 and drop out at the threshold filter.
+;;  - All definition names that are referenced from formulas or functions are
+;;    written without spaces to avoid tokenising problems.
+
+[#Menu: Gateway of Tally]
+    Add : Item : "Cash Audit Reports" : Menu : CAR Main Menu
+
+[Menu: CAR Main Menu]
+    Title    : "Cash Audit Reports"
+    Key Item : "40A(3) - Cash Payments above Rs.10,000 per Person per Day" : 1 : Display : CAR40A3Report
+    Key Item : "269ST - Cash Receipts of Rs.2,00,000 or more per Person per Day" : 2 : Display : CAR269STReport
+    Key Item : "269SS - Cash Acceptance of Loans / Deposits Rs.20,000 or more" : 3 : Display : CAR269SSReport
+    Key Item : "269T - Cash Repayment of Loans / Deposits Rs.20,000 or more" : 4 : Display : CAR269TReport
+    Key Item : "Diagnostic - All Entries in Cash Payment / Receipt Vouchers" : D : Display : CARDiagReport
+
+;; ---------------------------------------------------------------------------
+;; Formulas
+;; ---------------------------------------------------------------------------
+[System: Formula]
+    ;; Voucher level
+    CARInPeriod      : $Date >= ##SVFromDate AND $Date <= ##SVToDate
+    CARValidVch      : NOT $IsCancelled AND NOT $IsOptional AND NOT $IsPostDated
+    CARIsPayVch      : $$IsPayment:$VoucherTypeName
+    CARIsRctVch      : $$IsReceipt:$VoucherTypeName
+    CARVchHasCash    : ($$FilterCount:AllLedgerEntries:CARIsCashLed) > 0
+
+    ;; Ledger-entry level.  Cash = any ledger under Cash-in-Hand (or its
+    ;; sub-groups), plus a ledger literally named "Cash" kept elsewhere.
+    CARIsCashLed     : ($$IsLedOfGrp:$LedgerName:$$GroupCash) OR ($LedgerName = "Cash")
+    CARIsLoanLed     : ($_PrimaryGroup:Ledger:$LedgerName) = "Loans (Liability)"
+    CARPayParty      : NOT @@CARIsCashLed AND $IsDeemedPositive
+    CARRctParty      : NOT @@CARIsCashLed AND NOT $IsDeemedPositive
+    CARPayLoanParty  : @@CARPayParty AND @@CARIsLoanLed
+    CARRctLoanParty  : @@CARRctParty AND @@CARIsLoanLed
+
+    ;; Thresholds, tested on the aggregated objects
+    CARAbove10000    : $CARAmount > 10000
+    CARAtLeast200000 : $CARAmount >= 200000
+    CARAtLeast20000  : $CARAmount >= 20000
+    CARNonZero       : $CARDebit <> 0 OR $CARCredit <> 0
+
+;; ---------------------------------------------------------------------------
+;; Source vouchers (no Child Of: for Type Voucher that means "vouchers of a
+;; ledger", and using the company name there returns nothing)
+;; ---------------------------------------------------------------------------
+[Collection: CARCashPayVch]
+    Type   : Voucher
+    Fetch  : Date, VoucherNumber, VoucherTypeName, IsCancelled, IsOptional, IsPostDated
+    Fetch  : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive
+    Filter : CARInPeriod, CARValidVch, CARIsPayVch, CARVchHasCash
+
+[Collection: CARCashRctVch]
+    Type   : Voucher
+    Fetch  : Date, VoucherNumber, VoucherTypeName, IsCancelled, IsOptional, IsPostDated
+    Fetch  : AllLedgerEntries.LedgerName, AllLedgerEntries.Amount, AllLedgerEntries.IsDeemedPositive
+    Filter : CARInPeriod, CARValidVch, CARIsRctVch, CARVchHasCash
+
+;; ---------------------------------------------------------------------------
+;; 40A(3): cash paid to a person (ledger) in a day, aggregate > 10,000
+;; ---------------------------------------------------------------------------
+[Collection: CAR40A3Coll]
+    Source Collection : CARCashPayVch
+    Walk              : AllLedgerEntries
+    By                : CARDate   : $Date
+    Aggr Compute      : CARDt     : Max : $Date
+    By                : CARLedger : $LedgerName
+    Aggr Compute      : CARAmount : Sum : If @@CARPayParty Then $$Abs:$Amount Else 0
+    Aggr Compute      : CARVchCnt : Sum : If @@CARPayParty Then 1 Else 0
+    Filter            : CARAbove10000
+    Sort              : Default : $CARDt, $CARLedger
+
+;; ---------------------------------------------------------------------------
+;; 269ST: cash received from a person (ledger) in a day, aggregate >= 2,00,000
+;; ---------------------------------------------------------------------------
+[Collection: CAR269STColl]
+    Source Collection : CARCashRctVch
+    Walk              : AllLedgerEntries
+    By                : CARDate   : $Date
+    Aggr Compute      : CARDt     : Max : $Date
+    By                : CARLedger : $LedgerName
+    Aggr Compute      : CARAmount : Sum : If @@CARRctParty Then $$Abs:$Amount Else 0
+    Aggr Compute      : CARVchCnt : Sum : If @@CARRctParty Then 1 Else 0
+    Filter            : CARAtLeast200000
+    Sort              : Default : $CARDt, $CARLedger
+
+;; ---------------------------------------------------------------------------
+;; 269SS / 269T: voucher-wise loan / deposit acceptance and repayment in cash
+;; ---------------------------------------------------------------------------
+[Collection: CAR269SSColl]
+    Source Collection : CARCashRctVch
+    Walk              : AllLedgerEntries
+    By                : CARDate    : $Date
+    Aggr Compute      : CARDt     : Max : $Date
+    By                : CARVchType : $VoucherTypeName
+    By                : CARVchNo   : $VoucherNumber
+    By                : CARLedger  : $LedgerName
+    Aggr Compute      : CARAmount  : Sum : If @@CARRctLoanParty Then $$Abs:$Amount Else 0
+    Filter            : CARAtLeast20000
+    Sort              : Default : $CARDt, $CARVchNo, $CARLedger
+
+[Collection: CAR269TColl]
+    Source Collection : CARCashPayVch
+    Walk              : AllLedgerEntries
+    By                : CARDate    : $Date
+    Aggr Compute      : CARDt     : Max : $Date
+    By                : CARVchType : $VoucherTypeName
+    By                : CARVchNo   : $VoucherNumber
+    By                : CARLedger  : $LedgerName
+    Aggr Compute      : CARAmount  : Sum : If @@CARPayLoanParty Then $$Abs:$Amount Else 0
+    Filter            : CARAtLeast20000
+    Sort              : Default : $CARDt, $CARVchNo, $CARLedger
+
+;; ---------------------------------------------------------------------------
+;; Diagnostic: every ledger entry of every cash payment / receipt voucher in the
+;; period, no thresholds.  Use it to check why a voucher is (not) reported.
+;; ---------------------------------------------------------------------------
+[Collection: CARDiagColl]
+    Source Collection : CARCashPayVch, CARCashRctVch
+    Walk              : AllLedgerEntries
+    By                : CARDate    : $Date
+    Aggr Compute      : CARDt     : Max : $Date
+    By                : CARVchType : $VoucherTypeName
+    By                : CARVchNo   : $VoucherNumber
+    By                : CARLedger  : $LedgerName
+    Aggr Compute      : CARDebit   : Sum : If $IsDeemedPositive Then $$Abs:$Amount Else 0
+    Aggr Compute      : CARCredit  : Sum : If $IsDeemedPositive Then 0 Else $$Abs:$Amount
+    Filter            : CARNonZero
+    Sort              : Default : $CARDt, $CARVchNo
+
+;; ---------------------------------------------------------------------------
+;; Reports
+;; ---------------------------------------------------------------------------
+[Report: CAR40A3Report]
+    Form     : CAR40A3Form
+    Title    : "40A(3) - Cash Payments above Rs.10,000 per Person per Day"
+
+[Report: CAR269STReport]
+    Form     : CAR269STForm
+    Title    : "269ST - Cash Receipts of Rs.2,00,000 or more per Person per Day"
+
+[Report: CAR269SSReport]
+    Form     : CAR269SSForm
+    Title    : "269SS - Cash Acceptance of Loans / Deposits Rs.20,000 or more"
+
+[Report: CAR269TReport]
+    Form     : CAR269TForm
+    Title    : "269T - Cash Repayment of Loans / Deposits Rs.20,000 or more"
+
+[Report: CARDiagReport]
+    Form     : CARDiagForm
+    Title    : "Diagnostic - All Entries in Cash Payment / Receipt Vouchers"
+
+;; ---------------------------------------------------------------------------
+;; Forms
+;; ---------------------------------------------------------------------------
+[Form: CARBaseForm]
+    Height  : 100% Page
+    Width   : 100% Page
+    Buttons : PrintButton, ExportButton
+    Button  : F2ChangePeriod
+    Keys    : ChangePeriod
+
+[Form: CAR40A3Form]
+    Use   : CARBaseForm
+    Parts : CARPeriodPart, CAR40A3Part
+
+[Form: CAR269STForm]
+    Use   : CARBaseForm
+    Parts : CARPeriodPart, CAR269STPart
+
+[Form: CAR269SSForm]
+    Use   : CARBaseForm
+    Parts : CARPeriodPart, CAR269SSPart
+
+[Form: CAR269TForm]
+    Use   : CARBaseForm
+    Parts : CARPeriodPart, CAR269TPart
+
+[Form: CARDiagForm]
+    Use   : CARBaseForm
+    Parts : CARPeriodPart, CARDiagPart
+
+;; ---------------------------------------------------------------------------
+;; Parts
+;; ---------------------------------------------------------------------------
+[Part: CARPeriodPart]
+    Lines : CARPeriodLine
+
+[Line: CARPeriodLine]
+    Fields : CARPeriodFld
+
+[Field: CARPeriodFld]
+    Use    : Name Field
+    Set As : "Period: " + $$String:##SVFromDate + " to " + $$String:##SVToDate + "   (F2 to change)"
+    Width  : 80
+    Style  : Normal Bold
+
+[Part: CAR40A3Part]
+    Lines         : CARDayHead, CARDayLine
+    Repeat        : CARDayLine : CAR40A3Coll
+    Bottom Lines  : CARDayTotal
+    Total         : CARAmountFld
+    Scroll        : Vertical
+    Common Border : Yes
+
+[Part: CAR269STPart]
+    Lines         : CARDayHead, CARDayLine
+    Repeat        : CARDayLine : CAR269STColl
+    Bottom Lines  : CARDayTotal
+    Total         : CARAmountFld
+    Scroll        : Vertical
+    Common Border : Yes
+
+[Part: CAR269SSPart]
+    Lines         : CARVchHead, CARVchLine
+    Repeat        : CARVchLine : CAR269SSColl
+    Bottom Lines  : CARVchTotal
+    Total         : CARAmountFld
+    Scroll        : Vertical
+    Common Border : Yes
+
+[Part: CAR269TPart]
+    Lines         : CARVchHead, CARVchLine
+    Repeat        : CARVchLine : CAR269TColl
+    Bottom Lines  : CARVchTotal
+    Total         : CARAmountFld
+    Scroll        : Vertical
+    Common Border : Yes
+
+[Part: CARDiagPart]
+    Lines         : CARDiagHead, CARDiagLine
+    Repeat        : CARDiagLine : CARDiagColl
+    Scroll        : Vertical
+    Common Border : Yes
+
+;; ---------------------------------------------------------------------------
+;; Lines
+;; ---------------------------------------------------------------------------
+;; Day-wise (40A3, 269ST)
+[Line: CARDayHead]
+    Fields : CARHDate, CARHLedger, CARHGroup, CARHCount, CARHAmount
+    Border : Thin Top Bottom
+
+[Line: CARDayLine]
+    Fields : CARDateFld, CARLedgerFld, CARGroupFld, CARCountFld, CARAmountFld
+
+[Line: CARDayTotal]
+    Fields : CARTotLabel, CARTotAmount
+    Border : Thin Top Bottom
+    Local  : Field : CARTotLabel : Width : 87
+
+;; Voucher-wise (269SS, 269T)
+[Line: CARVchHead]
+    Fields : CARHDate, CARHVchType, CARHVchNo, CARHLedger, CARHGroup, CARHAmount
+    Border : Thin Top Bottom
+
+[Line: CARVchLine]
+    Fields : CARDateFld, CARVchTypeFld, CARVchNoFld, CARLedgerFld, CARGroupFld, CARAmountFld
+
+[Line: CARVchTotal]
+    Fields : CARTotLabel, CARTotAmount
+    Border : Thin Top Bottom
+    Local  : Field : CARTotLabel : Width : 104
+
+;; Diagnostic
+[Line: CARDiagHead]
+    Fields : CARHDate, CARHVchType, CARHVchNo, CARHLedger, CARHGroup, CARHCashFlag, CARHDebit, CARHCredit
+    Border : Thin Top Bottom
+    Local  : Field : CARHLedger : Set As : "Ledger"
+
+[Line: CARDiagLine]
+    Fields : CARDateFld, CARVchTypeFld, CARVchNoFld, CARLedgerFld, CARGroupFld, CARCashFlagFld, CARDebitFld, CARCreditFld
+
+;; ---------------------------------------------------------------------------
+;; Heading fields
+;; ---------------------------------------------------------------------------
+[Field: CARHDate]
+    Use    : Name Field
+    Set As : "Date"
+    Width  : 12
+    Style  : Normal Bold
+
+[Field: CARHVchType]
+    Use    : Name Field
+    Set As : "Voucher Type"
+    Width  : 15
+    Style  : Normal Bold
+
+[Field: CARHVchNo]
+    Use    : Name Field
+    Set As : "Vch No."
+    Width  : 12
+    Style  : Normal Bold
+
+[Field: CARHLedger]
+    Use    : Name Field
+    Set As : "Counterparty Ledger"
+    Width  : 40
+    Style  : Normal Bold
+
+[Field: CARHGroup]
+    Use    : Name Field
+    Set As : "Group"
+    Width  : 25
+    Style  : Normal Bold
+
+[Field: CARHCount]
+    Use    : Name Field
+    Set As : "Entries"
+    Width  : 10
+    Align  : Right
+    Style  : Normal Bold
+
+[Field: CARHAmount]
+    Use    : Name Field
+    Set As : "Cash Amount"
+    Width  : 18
+    Align  : Right
+    Style  : Normal Bold
+
+[Field: CARHCashFlag]
+    Use    : Name Field
+    Set As : "Cash?"
+    Width  : 6
+    Style  : Normal Bold
+
+[Field: CARHDebit]
+    Use    : Name Field
+    Set As : "Debit"
+    Width  : 16
+    Align  : Right
+    Style  : Normal Bold
+
+[Field: CARHCredit]
+    Use    : Name Field
+    Set As : "Credit"
+    Width  : 16
+    Align  : Right
+    Style  : Normal Bold
+
+;; ---------------------------------------------------------------------------
+;; Detail fields
+;; ---------------------------------------------------------------------------
+[Field: CARDateFld]
+    Use    : Uni Date Field
+    Set As : $CARDt
+    Width  : 12
+
+[Field: CARVchTypeFld]
+    Use    : Name Field
+    Set As : $CARVchType
+    Width  : 15
+
+[Field: CARVchNoFld]
+    Use    : Name Field
+    Set As : $CARVchNo
+    Width  : 12
+
+[Field: CARLedgerFld]
+    Use    : Name Field
+    Set As : $CARLedger
+    Width  : 40
+
+[Field: CARGroupFld]
+    Use    : Name Field
+    Set As : $Parent:Ledger:$CARLedger
+    Width  : 25
+
+[Field: CARCountFld]
+    Use    : Number Field
+    Set As : $CARVchCnt
+    Width  : 10
+    Align  : Right
+
+[Field: CARAmountFld]
+    Use    : Amount Field
+    Set As : $CARAmount
+    Width  : 18
+
+[Field: CARCashFlagFld]
+    Use    : Name Field
+    Set As : If (($$IsLedOfGrp:$CARLedger:$$GroupCash) OR ($CARLedger = "Cash")) Then "Yes" Else ""
+    Width  : 6
+
+[Field: CARDebitFld]
+    Use    : Amount Field
+    Set As : $CARDebit
+    Width  : 16
+
+[Field: CARCreditFld]
+    Use    : Amount Field
+    Set As : $CARCredit
+    Width  : 16
+
+;; Totals
+[Field: CARTotLabel]
+    Use    : Name Field
+    Set As : "Total"
+    Style  : Normal Bold
+
+[Field: CARTotAmount]
+    Use    : Amount Field
+    Set As : $$Total:CARAmountFld
+    Width  : 18
+    Style  : Normal Bold
